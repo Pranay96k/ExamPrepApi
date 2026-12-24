@@ -16,9 +16,6 @@ uploads/
 *.log
 AGENTS.md
 README.md
-.github/workflows/.gitkeep
-app/ai/embeddings/.gitkeep
-.gitkeep
 docs/AI_MENTOR.md
 docs/API_CONTRACT.md
 docs/ARCHITECTURE.md
