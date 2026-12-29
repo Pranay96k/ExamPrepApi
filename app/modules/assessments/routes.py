@@ -145,6 +145,7 @@ def today(identity: Identity = Depends(student)):
 def browse_papers(
     identity: Identity = Depends(student),
     topic: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
+    year: Annotated[int | None, Query(ge=1900, le=2100)] = None,
 ):
     params = {
         "exam": f"eq.{selected_exam(identity)}", "select": f"{SUMMARY},submitted_at",
@@ -152,6 +153,8 @@ def browse_papers(
     }
     if topic is not None:
         params["topic"] = f"eq.{topic}"
+    if year is not None:
+        params["paper_year"] = f"eq.{year}"
     return catalog_request(identity, "student_practice_papers", params=params)
 
 

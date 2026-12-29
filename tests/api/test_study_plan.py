@@ -53,6 +53,11 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual([item["minutes"] for item in plan["activities"]], [9, 12, 9])
         self.assertEqual(plan["activities"][1]["kind"], "self_check")
 
+    def test_small_sample_does_not_displace_an_untried_topic(self):
+        small_sample = {**TOPICS[1], "answered": 4, "correct": 0}
+        topic, reason = pick_topic([TOPICS[0], small_sample], None, DAY)
+        self.assertEqual((topic["title"], reason), ("History", "syllabus_rotation"))
+
     def test_past_target_and_no_attempts(self):
         with patch("app.modules.study_planner.routes.catalog_request", side_effect=[[], []]):
             result = make_plan(self.identity, self.snapshot("2026-12-31"), DAY)

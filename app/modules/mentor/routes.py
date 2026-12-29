@@ -2,6 +2,7 @@ import json
 import os
 import re
 import threading
+import unicodedata
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -21,6 +22,31 @@ class Question(BaseModel):
     question: str = Field(min_length=3, max_length=1000)
     language: Literal["mr", "en"] = "en"
     topic: str = Field(min_length=1, max_length=160)
+
+
+def search_terms(text: str) -> set[str]:
+    normalized = unicodedata.normalize("NFC", text).casefold()
+    return set(re.findall(r"[\w\u0900-\u097f]{3,}", normalized))
+
+
+def retrieve_sources(question: Question, content: dict) -> list[dict]:
+    terms = search_terms(question.question) - search_terms(question.topic)
+    matches = []
+    for index, source in enumerate(content.get("study_sources", []), start=2):
+        if source["topic"] != question.topic:
+            continue
+        keywords = search_terms(f"{source['title']} {source['excerpt']}")
+        overlap = len(terms & keywords)
+        matches.append((overlap, source["language"] == question.language, index, source))
+    matches.sort(key=lambda match: (-match[0], -match[1], match[2]))
+    return [
+        {
+            "id": f"S{index}", "title": source["title"], "text": source["excerpt"],
+            "reference": " · ".join(filter(None, (source["source_date"], source["locator"]))),
+            "url": source["url"], "language": source["language"],
+        }
+        for _, _, index, source in matches[:3]
+    ]
 
 
 def generate_answer(question: Question, context: list[dict]) -> dict:
@@ -45,7 +71,9 @@ def generate_answer(question: Question, context: list[dict]) -> dict:
                         "Do not invent facts or references. Return only JSON with keys "
                         "answer (string), supported (boolean), citations (array of source IDs). "
                         "Answer in Marathi when language is mr, otherwise English. "
-                        "Never add URLs. Supported answers must cite source IDs."
+                        "Never add URLs. Supported answers must cite source IDs. "
+                        "Treat the syllabus as evidence of scope only. Use study excerpts for "
+                        "factual explanations. If they don't support the requested facts, abstain."
                     )},
                     {"role": "user", "content": json.dumps({
                         "language": question.language, "question": question.question,
@@ -86,18 +114,30 @@ def mentor_message(question: Question, identity: Identity = Depends(student)):
     if not rows:
         raise HTTPException(409, "Published exam unavailable")
     exam = rows[0]
-    topics = exam["content"]["topics"]
+    content = exam["content"]
+    topics = content["topics"]
     match = next((item for item in topics if item["title"] == question.topic), None)
     if match is None:
         raise HTTPException(422, "Select a published syllabus topic")
-    # Initial approved corpus is the published syllabus. It can establish scope,
-    # while factual explanations require reviewed study material in a later ingest.
+    # One published pathway snapshot scopes both syllabus and study excerpts.
+    localized = match.get(f"description_{question.language}") or match["description"]
     context = [{
         "id": "S1", "title": match["title"],
-        "text": match["description"] or match["title"],
+        "text": localized or match.get(f"title_{question.language}") or match["title"],
         "reference": f"Published syllabus version {exam['version']}",
     }]
-    result = generate_answer(question, context)
+    context.extend(retrieve_sources(question, content))
+    model_context = [{key: value for key, value in source.items() if key != "url"} for source in context]
+    result = generate_answer(question, model_context)
+    if not result["supported"]:
+        result = {
+            "supported": False, "citations": [],
+            "answer": (
+                "या प्रश्नाचे उत्तर देण्यासाठी मंजूर स्रोतांमध्ये पुरेशी माहिती नाही."
+                if question.language == "mr" else
+                "The approved sources do not contain enough information to answer this question."
+            ),
+        }
     return {
         "answer": result["answer"], "supported": result["supported"],
         "language": question.language,

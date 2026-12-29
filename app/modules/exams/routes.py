@@ -1,9 +1,11 @@
 import os
-from typing import Annotated
+from datetime import date
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, model_validator
 
 from app.core.auth import Identity, admin, student, supabase_url
 
@@ -14,12 +16,46 @@ ExamSlug = Annotated[str, StringConstraints(max_length=80, pattern=SLUG_PATTERN)
 SlugPath = Annotated[str, Path(max_length=80, pattern=SLUG_PATTERN)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 CatalogLabel = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
+Locale = Literal["en", "mr"]
+ReviewPoint = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+Excerpt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1200)]
 
 
 class Topic(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: Title
     description: str = Field(default="", max_length=1500)
+    title_en: CatalogLabel = ""
+    title_mr: CatalogLabel = ""
+    description_en: str = Field(default="", max_length=1500)
+    description_mr: str = Field(default="", max_length=1500)
+
+
+class StudySource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    topic: Title
+    title: Title
+    url: HttpUrl
+    source_date: date
+    language: Locale
+    locator: CatalogLabel = ""
+    reuse_basis: ReviewPoint
+    excerpt: Excerpt
+
+    @model_validator(mode="after")
+    def check_source_url(self):
+        if self.url.scheme != "https" or self.url.username or self.url.password:
+            raise ValueError("Use a public HTTPS source URL without credentials")
+        return self
+
+
+class StageExercise(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["mains", "interview", "specialized"]
+    language: Locale
+    title: Title
+    prompt: Excerpt
+    checklist: list[ReviewPoint] = Field(min_length=1, max_length=8)
 
 
 class ExamContent(BaseModel):
@@ -31,6 +67,20 @@ class ExamContent(BaseModel):
     source_title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)] = ""
     source_url: str = Field(default="", max_length=1000, pattern=r"^(?:|https://[^\s]+)$")
     topics: list[Topic] = Field(default_factory=list, max_length=100)
+    effective_cycle: CatalogLabel = ""
+    source_date: date | None = None
+    reuse_basis: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+    study_sources: list[StudySource] = Field(default_factory=list, max_length=20)
+    stage_exercises: list[StageExercise] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def validate_topic_references(self):
+        titles = {topic.title for topic in self.topics}
+        if len(titles) != len(self.topics):
+            raise ValueError("Use a unique identifier title for each syllabus topic")
+        if any(source.topic not in titles for source in self.study_sources):
+            raise ValueError("Each study source must reference a topic in this syllabus")
+        return self
 
 
 class CreateExam(BaseModel):
@@ -42,6 +92,10 @@ class CreateExam(BaseModel):
 class Revision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: int = Field(gt=0, strict=True)
+
+
+class Publication(Revision):
+    review_confirmed: bool = False
 
 
 class EditExam(Revision):
@@ -102,7 +156,7 @@ def one_exam(rows: list) -> dict:
     return rows[0]
 
 
-@student_router.get("", response_model=list[ExamSummary])
+@student_router.get("", response_model=list[ExamSummary], response_model_exclude_unset=True)
 def list_exams(identity: Identity = Depends(student)) -> list[ExamSummary]:
     rows = catalog_request(
         identity, "published_exams", params={
@@ -113,19 +167,19 @@ def list_exams(identity: Identity = Depends(student)) -> list[ExamSummary]:
     return [ExamSummary.model_validate(row) for row in rows]
 
 
-@student_router.get("/{slug}/syllabus", response_model=PublishedExam)
+@student_router.get("/{slug}/syllabus", response_model=PublishedExam, response_model_exclude_unset=True)
 def get_syllabus(slug: SlugPath, identity: Identity = Depends(student)) -> dict:
     return one_exam(catalog_request(identity, "published_exams", params={"slug": f"eq.{slug}"}))
 
 
-@admin_router.get("", response_model=list[AdminExam])
+@admin_router.get("", response_model=list[AdminExam], response_model_exclude_unset=True)
 def admin_exams(identity: Identity = Depends(admin)) -> list:
     return catalog_request(identity, "exam_catalog", params={"order": "slug"})
 
 
-@admin_router.post("", response_model=AdminExam, status_code=201)
+@admin_router.post("", response_model=AdminExam, response_model_exclude_unset=True, status_code=201)
 def create_exam(exam: CreateExam, identity: Identity = Depends(admin)) -> dict:
-    return one_exam(catalog_request(identity, "exam_catalog", "POST", body=exam.model_dump()))
+    return one_exam(catalog_request(identity, "exam_catalog", "POST", body=exam.model_dump(mode="json", exclude_unset=True)))
 
 
 def write_revision(identity: Identity, slug: str, revision: int, values: dict) -> dict:
@@ -139,13 +193,35 @@ def write_revision(identity: Identity, slug: str, revision: int, values: dict) -
     return rows[0]
 
 
-@admin_router.put("/{slug}", response_model=AdminExam)
+@admin_router.put("/{slug}", response_model=AdminExam, response_model_exclude_unset=True)
 def edit_exam(slug: SlugPath, edit: EditExam, identity: Identity = Depends(admin)) -> dict:
-    return write_revision(identity, slug, edit.revision, {"draft": edit.draft.model_dump()})
+    return write_revision(identity, slug, edit.revision, {"draft": edit.draft.model_dump(mode="json", exclude_unset=True)})
 
 
-@admin_router.post("/{slug}/publish", response_model=AdminExam)
-def publish_exam(slug: SlugPath, change: Revision, identity: Identity = Depends(admin)) -> dict:
+def requires_source_review(draft: ExamContent, published_version: int) -> bool:
+    translated = any(
+        topic.title_en or topic.title_mr or topic.description_en or topic.description_mr
+        for topic in draft.topics
+    )
+    return bool(
+        not published_version or draft.study_sources or draft.stage_exercises or translated
+        or draft.source_date or draft.effective_cycle or draft.reuse_basis
+    )
+
+
+def has_official_source(draft: ExamContent) -> bool:
+    try:
+        url = urlsplit(draft.source_url)
+        host = url.hostname or ""
+        official = any(host == domain or host.endswith(f".{domain}")
+                       for domain in ("mpsc.gov.in", "mpsconline.gov.in"))
+        return official and not url.username and not url.password
+    except ValueError:
+        return False
+
+
+@admin_router.post("/{slug}/publish", response_model=AdminExam, response_model_exclude_unset=True)
+def publish_exam(slug: SlugPath, change: Publication, identity: Identity = Depends(admin)) -> dict:
     row = AdminExam.model_validate(one_exam(catalog_request(
         identity, "exam_catalog", params={"slug": f"eq.{slug}"},
     )))
@@ -153,6 +229,13 @@ def publish_exam(slug: SlugPath, change: Revision, identity: Identity = Depends(
         raise HTTPException(409, "Exam draft changed. Reload before publishing")
     if not row.draft.topics:
         raise HTTPException(422, "Add at least one topic before publishing")
+    draft = row.draft
+    if requires_source_review(draft, row.published_version):
+        if not all((draft.family, draft.stage, draft.source_title, draft.effective_cycle,
+                    draft.source_date, draft.reuse_basis)) or not has_official_source(draft):
+            raise HTTPException(422, "Add the official MPSC source, family, stage, cycle, date and reuse basis")
+        if not change.review_confirmed:
+            raise HTTPException(422, "Confirm the source and editorial review before publishing")
     return write_revision(identity, slug, change.revision, {
-        "published": row.draft.model_dump(), "published_version": row.published_version + 1,
+        "published": draft.model_dump(mode="json", exclude_unset=True), "published_version": row.published_version + 1,
     })

@@ -57,6 +57,33 @@ class MentorTest(unittest.TestCase):
         self.assertEqual(result['sources'], CONTEXT)
         self.assertEqual(result['syllabus_url'], '/exams/mpsc-group-c-prelims')
 
+    def test_reviewed_excerpts_are_scoped_ranked_and_cited(self):
+        self.login()
+        source = {
+            'topic': TOPIC, 'title': 'Reviewed Marathi example', 'excerpt': 'किल्ल्यांची रचना आणि संरक्षण.',
+            'language': 'mr', 'url': 'https://example.org/reading', 'source_date': '2026-01-02',
+            'locator': 'Section 1',
+        }
+        exam = {'version': 3, 'content': {
+            'topics': [{'title': TOPIC, 'description': CONTEXT[0]['text']}],
+            'study_sources': [{**source, 'topic': 'Other topic'}, source],
+        }}
+        payload = {'topic': TOPIC, 'language': 'mr', 'question': 'किल्ल्यांची रचना कशी होती?'}
+        with patch('app.modules.mentor.routes.profile_request', return_value={'exam': 'mpsc-group-c-prelims'}):
+            with patch('app.modules.mentor.routes.catalog_request', return_value=[exam]):
+                with patch('app.modules.mentor.routes.generate_answer') as model:
+                    model.return_value = {'answer': 'किल्ल्यांची रचना [S3].', 'supported': True, 'citations': ['S3']}
+                    response = self.client.post('/api/v1/mentor/messages', json=payload)
+                    model.return_value = {'answer': 'Ignored', 'supported': False, 'citations': ['S3']}
+                    unsupported = self.client.post('/api/v1/mentor/messages', json=payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([entry['id'] for entry in model.call_args.args[1]], ['S1', 'S3'])
+        self.assertNotIn('url', model.call_args.args[1][1])
+        self.assertEqual(response.json()['sources'][0]['url'], source['url'])
+        self.assertEqual(response.json()['sources'][0]['reference'], '2026-01-02 · Section 1')
+        self.assertEqual(unsupported.json()['sources'], [])
+        self.assertFalse(unsupported.json()['supported'])
+
     def test_provider_validation_rejects_forged_and_missing_citations(self):
         variants = [
             {'answer': 'Claim', 'supported': True, 'citations': ['S99']},

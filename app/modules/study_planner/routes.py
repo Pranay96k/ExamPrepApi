@@ -10,6 +10,7 @@ from app.modules.exams.routes import catalog_request
 router = APIRouter(prefix="/study-plans", tags=["study plans"])
 INDIA = timezone(timedelta(hours=5, minutes=30))
 TopicTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+MIN_ANSWERED_FOR_WEAK_TOPIC = 5
 
 
 class PlanAdjustment(BaseModel):
@@ -36,7 +37,11 @@ def pick_topic(topics: list[dict], override: str | None, day: date) -> tuple[dic
         if selected:
             return selected, "chosen"
 
-    weak = [topic for topic in topics if topic["answered"] and topic["correct"] * 10 < topic["answered"] * 7]
+    weak = [
+        topic for topic in topics
+        if topic["answered"] >= MIN_ANSWERED_FOR_WEAK_TOPIC
+        and topic["correct"] * 10 < topic["answered"] * 7
+    ]
     if weak:
         return min(weak, key=lambda topic: (
             topic["correct"] / topic["answered"], -topic["answered"], topic["position"],
@@ -44,7 +49,8 @@ def pick_topic(topics: list[dict], override: str | None, day: date) -> tuple[dic
 
     if topics:
         untried = [topic for topic in topics if topic["attempts"] == 0]
-        choices = untried or topics
+        small_sample = [topic for topic in topics if topic["answered"] < MIN_ANSWERED_FOR_WEAK_TOPIC]
+        choices = untried or small_sample or topics
         return choices[day.toordinal() % len(choices)], "syllabus_rotation"
 
     return None, "syllabus_rotation"
