@@ -1,0 +1,148 @@
+import os
+from typing import Annotated
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Path
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.core.auth import Identity, admin, student, supabase_url
+
+student_router = APIRouter(prefix="/exams", tags=["exams"])
+admin_router = APIRouter(prefix="/admin/exams", tags=["admin exams"])
+SLUG_PATTERN = r"^[a-z0-9]+(-[a-z0-9]+)*$"
+ExamSlug = Annotated[str, StringConstraints(max_length=80, pattern=SLUG_PATTERN)]
+SlugPath = Annotated[str, Path(max_length=80, pattern=SLUG_PATTERN)]
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+
+
+class Topic(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: Title
+    description: str = Field(default="", max_length=1500)
+
+
+class ExamContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Title
+    description: str = Field(default="", max_length=2000)
+    topics: list[Topic] = Field(default_factory=list, max_length=100)
+
+
+class CreateExam(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slug: ExamSlug
+    draft: ExamContent
+
+
+class Revision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(gt=0, strict=True)
+
+
+class EditExam(Revision):
+    draft: ExamContent
+
+
+class ExamSummary(BaseModel):
+    slug: ExamSlug
+    name: str
+    version: int
+
+
+class PublishedExam(BaseModel):
+    slug: ExamSlug
+    content: ExamContent
+    version: int
+
+
+class AdminExam(BaseModel):
+    slug: ExamSlug
+    draft: ExamContent
+    draft_revision: int
+    published: ExamContent | None
+    published_version: int
+
+
+def catalog_request(identity: Identity, resource: str, method: str = "GET", *,
+                    params: dict | None = None, body: dict | None = None,
+                    prefer: str = "return=representation") -> list:
+    key = os.getenv("SUPABASE_PUBLISHABLE_KEY")
+    if not key:
+        raise HTTPException(503, "Exam storage is unavailable")
+    try:
+        response = httpx.request(
+            method, f"{supabase_url()}/rest/v1/{resource}",
+            params=params, json=body, timeout=5,
+            headers={
+                "apikey": key, "Authorization": f"Bearer {identity.token}",
+                "Prefer": prefer,
+            },
+        )
+        if response.status_code == 409:
+            raise HTTPException(409, "That exam already exists or was changed")
+        response.raise_for_status()
+        records = response.json()
+        if not isinstance(records, list):
+            raise ValueError("Unexpected catalog response")
+        return records
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(502, "Exam storage is unavailable") from error
+
+
+def one_exam(rows: list) -> dict:
+    if not rows:
+        raise HTTPException(404, "Exam not found")
+    return rows[0]
+
+
+@student_router.get("", response_model=list[ExamSummary])
+def list_exams(identity: Identity = Depends(student)) -> list[ExamSummary]:
+    rows = catalog_request(
+        identity, "published_exams", params={"order": "slug", "select": "slug,version,name:content->>name"},
+    )
+    return [ExamSummary.model_validate(row) for row in rows]
+
+
+@student_router.get("/{slug}/syllabus", response_model=PublishedExam)
+def get_syllabus(slug: SlugPath, identity: Identity = Depends(student)) -> dict:
+    return one_exam(catalog_request(identity, "published_exams", params={"slug": f"eq.{slug}"}))
+
+
+@admin_router.get("", response_model=list[AdminExam])
+def admin_exams(identity: Identity = Depends(admin)) -> list:
+    return catalog_request(identity, "exam_catalog", params={"order": "slug"})
+
+
+@admin_router.post("", response_model=AdminExam, status_code=201)
+def create_exam(exam: CreateExam, identity: Identity = Depends(admin)) -> dict:
+    return one_exam(catalog_request(identity, "exam_catalog", "POST", body=exam.model_dump()))
+
+
+def write_revision(identity: Identity, slug: str, revision: int, values: dict) -> dict:
+    rows = catalog_request(
+        identity, "exam_catalog", "PATCH",
+        params={"slug": f"eq.{slug}", "draft_revision": f"eq.{revision}"},
+        body={**values, "draft_revision": revision + 1},
+    )
+    if not rows:
+        raise HTTPException(409, "Exam draft changed. Reload before retrying")
+    return rows[0]
+
+
+@admin_router.put("/{slug}", response_model=AdminExam)
+def edit_exam(slug: SlugPath, edit: EditExam, identity: Identity = Depends(admin)) -> dict:
+    return write_revision(identity, slug, edit.revision, {"draft": edit.draft.model_dump()})
+
+
+@admin_router.post("/{slug}/publish", response_model=AdminExam)
+def publish_exam(slug: SlugPath, change: Revision, identity: Identity = Depends(admin)) -> dict:
+    row = AdminExam.model_validate(one_exam(catalog_request(
+        identity, "exam_catalog", params={"slug": f"eq.{slug}"},
+    )))
+    if row.draft_revision != change.revision:
+        raise HTTPException(409, "Exam draft changed. Reload before publishing")
+    if not row.draft.topics:
+        raise HTTPException(422, "Add at least one topic before publishing")
+    return write_revision(identity, slug, change.revision, {
+        "published": row.draft.model_dump(), "published_version": row.published_version + 1,
+    })
