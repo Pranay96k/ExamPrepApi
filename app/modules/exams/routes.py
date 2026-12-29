@@ -13,6 +13,7 @@ SLUG_PATTERN = r"^[a-z0-9]+(-[a-z0-9]+)*$"
 ExamSlug = Annotated[str, StringConstraints(max_length=80, pattern=SLUG_PATTERN)]
 SlugPath = Annotated[str, Path(max_length=80, pattern=SLUG_PATTERN)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+CatalogLabel = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
 
 
 class Topic(BaseModel):
@@ -24,7 +25,11 @@ class Topic(BaseModel):
 class ExamContent(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Title
+    family: CatalogLabel = ""
+    stage: CatalogLabel = ""
     description: str = Field(default="", max_length=2000)
+    source_title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)] = ""
+    source_url: str = Field(default="", max_length=1000, pattern=r"^(?:|https://[^\s]+)$")
     topics: list[Topic] = Field(default_factory=list, max_length=100)
 
 
@@ -46,6 +51,8 @@ class EditExam(Revision):
 class ExamSummary(BaseModel):
     slug: ExamSlug
     name: str
+    family: str | None = None
+    stage: str | None = None
     version: int
 
 
@@ -98,7 +105,10 @@ def one_exam(rows: list) -> dict:
 @student_router.get("", response_model=list[ExamSummary])
 def list_exams(identity: Identity = Depends(student)) -> list[ExamSummary]:
     rows = catalog_request(
-        identity, "published_exams", params={"order": "slug", "select": "slug,version,name:content->>name"},
+        identity, "published_exams", params={
+            "order": "slug",
+            "select": "slug,version,name:content->>name,family:content->>family,stage:content->>stage",
+        },
     )
     return [ExamSummary.model_validate(row) for row in rows]
 
